@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/design_tokens.dart';
+import '../../shared/widgets/document_paper.dart';
 
 /// A persistent pinch preview above the card's clipping and navigation.
 class InboxDocumentZoom extends StatefulWidget {
@@ -281,11 +282,13 @@ class _InboxDocumentZoomState extends State<InboxDocumentZoom>
                           children: [
                             Positioned.fromRect(
                               rect: page.shift(-clip.topLeft),
-                              child: Image(
-                                key: const ValueKey('document-zoom-image'),
-                                image: widget.image,
-                                fit: BoxFit.fill,
-                                gaplessPlayback: true,
+                              child: DocumentPaper(
+                                child: Image(
+                                  key: const ValueKey('document-zoom-image'),
+                                  image: widget.image,
+                                  fit: BoxFit.fill,
+                                  gaplessPlayback: true,
+                                ),
                               ),
                             ),
                           ],

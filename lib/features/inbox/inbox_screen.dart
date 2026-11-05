@@ -18,6 +18,7 @@ import '../../core/models/tag.dart';
 import '../../shared/error_banner.dart';
 import '../../shared/format.dart';
 import '../../shared/widgets/stamp_chip.dart';
+import '../../shared/widgets/document_paper.dart';
 import '../../shared/widgets/tag_chip.dart';
 import '../documents/document_detail_screen.dart' show displayCustomFieldValue;
 import '../scanner/processing/metadata_matcher.dart';
@@ -801,6 +802,7 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
             width: p.width * 2,
             height: p.height * 2,
             format: PdfPageImageFormat.png,
+            backgroundColor: '#FFFFFF',
           );
           if (_disposed || img == null) return null;
           final bytes = img.bytes;
@@ -878,7 +880,7 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  ColoredBox(color: tokens.paper, child: image),
+                  DocumentPaper(child: image),
                   if (count > 1)
                     Positioned(
                       top: Spacing.sm,
@@ -894,9 +896,9 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
                                   horizontal: 2,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: i == _page
-                                      ? Colors.black54
-                                      : Colors.black.withValues(alpha: 0.15),
+                                  color: tokens.ink.withValues(
+                                    alpha: i == _page ? 0.54 : 0.15,
+                                  ),
                                   borderRadius: BorderRadius.circular(2),
                                 ),
                               ),
