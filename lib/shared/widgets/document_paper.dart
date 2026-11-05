@@ -1,9 +1,7 @@
 import 'package:flutter/material.dart';
 
-import '../../core/design_tokens.dart';
-
-/// Flatten transparent document pixels before adapting paper and ink together.
-/// Apply only to the document image, never to controls or metadata.
+/// Paperless-ngx thumbnail styling, also used for the inbox's full-screen zoom.
+/// Flatten transparency before filtering so PDF text and paper stay readable.
 class DocumentPaper extends StatelessWidget {
   const DocumentPaper({super.key, required this.child});
 
@@ -13,26 +11,26 @@ class DocumentPaper extends StatelessWidget {
   Widget build(BuildContext context) {
     final paper = ColoredBox(color: Colors.white, child: child);
     if (Theme.of(context).brightness != Brightness.dark) return paper;
-    final tokens = AppTokens.of(context);
-    final ink = tokens.ink;
-    final background = tokens.paper;
     return ColorFiltered(
-      colorFilter: ColorFilter.matrix([
-        background.r - ink.r,
+      // Paperless-ngx src-ui/src/theme.scss: invert(95%) hue-rotate(180deg).
+      // Combined CSS matrices: H(180) * (0.95 - 0.9 * RGB). The hue rotation
+      // keeps colored document elements near their original hue.
+      colorFilter: const ColorFilter.matrix([
+        0.5166,
+        -1.287,
+        -0.1296,
         0,
+        242.25,
+        -0.3834,
+        -0.387,
+        -0.1296,
         0,
+        242.25,
+        -0.3834,
+        -1.287,
+        0.7704,
         0,
-        ink.r * 255,
-        0,
-        background.g - ink.g,
-        0,
-        0,
-        ink.g * 255,
-        0,
-        0,
-        background.b - ink.b,
-        0,
-        ink.b * 255,
+        242.25,
         0,
         0,
         0,

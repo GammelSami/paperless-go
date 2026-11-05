@@ -3,7 +3,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:paperless_go/core/design_tokens.dart';
 import 'package:paperless_go/core/theme.dart';
 import 'package:paperless_go/shared/widgets/document_paper.dart';
 
@@ -58,8 +57,8 @@ void main() {
         );
       }
 
-      final paper = dark ? AppTokens.dark.paper : Colors.white;
-      final ink = dark ? AppTokens.dark.ink : Colors.black;
+      final paper = dark ? const Color(0xFF0D0D0D) : Colors.white;
+      final ink = dark ? const Color(0xFFF2F2F2) : Colors.black;
       expect(pixel(5), paper, reason: 'Transparent paper must be flattened.');
       expect(
         pixel(15),
@@ -71,7 +70,17 @@ void main() {
         paper,
         reason: 'Opaque and transparent pages must match.',
       );
-      if (!dark) expect(pixel(35).toARGB32(), Colors.blue.toARGB32());
+      if (dark) {
+        final blue = pixel(35);
+        expect(blue.b, greaterThan(blue.g));
+        expect(
+          blue.g,
+          greaterThan(blue.r),
+          reason: 'Paperless hue correction must keep blue blue, not yellow.',
+        );
+      } else {
+        expect(pixel(35).toARGB32(), Colors.blue.toARGB32());
+      }
     }
   });
 }
