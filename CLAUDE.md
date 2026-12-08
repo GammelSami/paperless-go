@@ -436,6 +436,8 @@ GET /api/search/auto_complete/?term=inv  → autocomplete suggestions
 
 ## Build & Test Commands
 
+Deploy: push to `main` → `.github/workflows/fork-release.yml` builds a signed APK as GitHub release → Obtainium updates Sam's Pixel. No manual install.
+
 ```bash
 # Run all tests
 flutter test
