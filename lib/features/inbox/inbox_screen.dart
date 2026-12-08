@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -262,8 +265,8 @@ abstract final class _CardStyle {
 /// for paging (right half = next page, left half = previous), so the thumb
 /// never has to reach the top. The info block is as tall as its content and
 /// only scrolls past 60 % of the card; the page gets everything else.
-/// Only the bottom row acts: pencil = quick edit, dates = full detail view,
-/// ✓ accepts.
+/// Only the bottom row acts: pencil = quick edit, page-x = delete current page,
+/// dates = full detail view, ✓ accepts.
 class _InboxCard extends ConsumerWidget {
   const _InboxCard({
     required this.document,
@@ -326,70 +329,66 @@ class _InboxCard extends ConsumerWidget {
       child: Opacity(
         opacity: dimmed ? 0.55 : 1,
         child: LayoutBuilder(
-          builder: (context, box) => Column(
-            children: [
-              Expanded(
-                child: _PagedPreview(
-                  key: ValueKey(document.id),
-                  document: document,
-                  interactive: !dimmed,
-                  maxInfoHeight: box.maxHeight * 0.6,
-                  info: _CardInfo(document: document),
-                ),
-              ),
-              if (!dimmed)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                    Spacing.sm,
-                    0,
-                    Spacing.lg,
-                    Spacing.md,
-                  ),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        onPressed: onEdit,
-                        tooltip: 'Bearbeiten',
-                        iconSize: 28,
-                        icon: Icon(
-                          Icons.edit,
-                          color: tokens.stamp.withValues(alpha: 0.85),
+          builder: (context, box) => _PagedPreview(
+            key: ValueKey(document.id),
+            document: document,
+            interactive: !dimmed,
+            maxInfoHeight: box.maxHeight * 0.6,
+            info: _CardInfo(document: document),
+            footer: dimmed
+                ? null
+                : (deletePageButton) => Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      Spacing.sm,
+                      0,
+                      Spacing.lg,
+                      Spacing.md,
+                    ),
+                    child: Row(
+                      children: [
+                        IconButton(
+                          onPressed: onEdit,
+                          tooltip: 'Bearbeiten',
+                          iconSize: 28,
+                          icon: Icon(
+                            Icons.edit,
+                            color: tokens.stamp.withValues(alpha: 0.85),
+                          ),
                         ),
-                      ),
-                      Expanded(
-                        child: InkWell(
-                          onTap: onDetails,
-                          borderRadius: BorderRadius.circular(Radii.md),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              vertical: Spacing.sm,
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                dateLine(
-                                  Icons.description_outlined,
-                                  'Dokumentdatum',
-                                  document.created,
-                                ),
-                                for (final (name, d) in dateFields)
-                                  dateLine(Icons.priority_high, name, d),
-                              ],
+                        deletePageButton,
+                        Expanded(
+                          child: InkWell(
+                            onTap: onDetails,
+                            borderRadius: BorderRadius.circular(Radii.md),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: Spacing.sm,
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  dateLine(
+                                    Icons.description_outlined,
+                                    'Dokumentdatum',
+                                    document.created,
+                                  ),
+                                  for (final (name, d) in dateFields)
+                                    dateLine(Icons.priority_high, name, d),
+                                ],
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      IconButton.filled(
-                        onPressed: onAccept,
-                        tooltip: 'Annehmen',
-                        iconSize: 28,
-                        padding: const EdgeInsets.all(Spacing.md),
-                        icon: const Icon(Icons.check),
-                      ),
-                    ],
+                        IconButton.filled(
+                          onPressed: onAccept,
+                          tooltip: 'Annehmen',
+                          iconSize: 28,
+                          padding: const EdgeInsets.all(Spacing.md),
+                          icon: const Icon(Icons.check),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-            ],
           ),
         ),
       ),
@@ -730,22 +729,32 @@ class _PagedPreview extends ConsumerStatefulWidget {
     required this.interactive,
     required this.info,
     required this.maxInfoHeight,
+    this.footer,
   });
 
   final Document document;
   final bool interactive;
   final Widget info;
   final double maxInfoHeight;
+  final Widget Function(Widget deletePageButton)? footer;
 
   @override
   ConsumerState<_PagedPreview> createState() => _PagedPreviewState();
 }
 
 class _PagedPreviewState extends ConsumerState<_PagedPreview> {
+  static const _deletePollInterval = Duration(seconds: 3);
+  static const _deletePollTimeout = Duration(minutes: 2);
+
   PdfDocument? _pdf;
+  File? _pdfFile;
   final _pages = <int, Uint8List>{};
   final _renders = <int, Future<Uint8List?>>{};
   int _page = 1;
+  int _downloadSeq = 0;
+  bool _deleting = false;
+  bool _waitingForServer = false;
+  bool _deleteTimedOut = false;
   bool _disposed = false;
 
   @override
@@ -760,21 +769,48 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
     if (widget.interactive && !old.interactive && _pdf == null) _open();
   }
 
+  Future<({PdfDocument pdf, File file})?> _downloadPdf({
+    String suffix = '',
+  }) async {
+    final api = ref.read(paperlessApiProvider);
+    final dir = await getTemporaryDirectory();
+    final id = widget.document.id;
+    final file = await api.downloadDocumentTyped(
+      id,
+      (ext) => '${dir.path}/inbox_$id$suffix.$ext',
+    );
+    if (_disposed) {
+      if (suffix.isNotEmpty) await _tryDelete(file);
+      return null;
+    }
+    if (!isPdfFile(file.path)) return null;
+    final pdf = await PdfDocument.openFile(file.path);
+    if (_disposed) {
+      await pdf.close();
+      if (suffix.isNotEmpty) await _tryDelete(file);
+      return null;
+    }
+    return (pdf: pdf, file: file);
+  }
+
+  Future<void> _tryDelete(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } on FileSystemException {
+      // Stale temp file; ignore cleanup errors.
+    }
+  }
+
   Future<void> _open() async {
     try {
-      final api = ref.read(paperlessApiProvider);
-      final dir = await getTemporaryDirectory();
-      final id = widget.document.id;
-      final file = await api.downloadDocumentTyped(
-        id,
-        (ext) => '${dir.path}/inbox_$id.$ext',
-      );
-      if (_disposed || !isPdfFile(file.path)) return;
-      final pdf = await PdfDocument.openFile(file.path);
-      if (_disposed) return pdf.close();
-      setState(() => _pdf = pdf);
+      final result = await _downloadPdf();
+      if (_disposed || result == null) return;
+      setState(() {
+        _pdf = result.pdf;
+        _pdfFile = result.file;
+      });
       await _show(1);
-      for (var page = 2; page <= pdf.pagesCount && page <= 3; page++) {
+      for (var page = 2; page <= result.pdf.pagesCount && page <= 3; page++) {
         unawaited(_renderPage(page));
       }
     } on Exception {
@@ -786,38 +822,194 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
     final pdf = _pdf;
     if (pdf == null || page < 1 || page > pdf.pagesCount) return;
     final bytes = await _renderPage(page);
-    if (_disposed || bytes == null) return;
+    if (_disposed || _pdf != pdf || bytes == null) return;
     setState(() => _page = page);
     if (page < pdf.pagesCount) unawaited(_renderPage(page + 1));
+  }
+
+  Future<Uint8List?> _renderPdfPage(PdfDocument pdf, int page) async {
+    try {
+      final p = await pdf.getPage(page);
+      try {
+        final img = await p.render(
+          width: p.width * 2,
+          height: p.height * 2,
+          format: PdfPageImageFormat.png,
+          backgroundColor: '#FFFFFF',
+        );
+        if (_disposed || img == null) return null;
+        return img.bytes;
+      } finally {
+        await p.close();
+      }
+    } on Exception {
+      return null;
+    }
   }
 
   Future<Uint8List?> _renderPage(int page) {
     final cached = _pages[page];
     if (cached != null) return Future.value(cached);
+    final pdf = _pdf;
+    if (pdf == null) return Future.value(null);
     return _renders.putIfAbsent(page, () async {
       try {
-        final p = await _pdf!.getPage(page);
-        try {
-          final img = await p.render(
-            width: p.width * 2,
-            height: p.height * 2,
-            format: PdfPageImageFormat.png,
-            backgroundColor: '#FFFFFF',
-          );
-          if (_disposed || img == null) return null;
-          final bytes = img.bytes;
-          _pages[page] = bytes;
-          if (mounted) await precacheImage(MemoryImage(bytes), context);
-          return bytes;
-        } finally {
-          await p.close();
-        }
-      } on Exception {
-        return null;
+        final bytes = await _renderPdfPage(pdf, page);
+        if (_disposed || _pdf != pdf || bytes == null) return null;
+        _pages[page] = bytes;
+        if (mounted) await precacheImage(MemoryImage(bytes), context);
+        return bytes;
       } finally {
-        _renders.remove(page);
+        if (_pdf == pdf) _renders.remove(page);
       }
     });
+  }
+
+  Future<bool?> _confirmDeletePage(int page, int count) {
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Seite $page von $count löschen?'),
+        content: const Text(
+          'Paperless entfernt die Seite aus dem Dokument. '
+          'Das dauert ein paar Sekunden.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Löschen'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _deleteCurrentPage() async {
+    final pdf = _pdf;
+    if (pdf == null || pdf.pagesCount <= 1 || _deleting || _deleteTimedOut) {
+      return;
+    }
+    final page = _page;
+    final count = pdf.pagesCount;
+    final confirmed = await _confirmDeletePage(page, count);
+    if (_disposed || !mounted || confirmed != true) return;
+
+    setState(() => _deleting = true);
+    try {
+      await ref.read(paperlessApiProvider).deletePages(widget.document.id, [
+        page,
+      ]);
+    } on DioException catch (e) {
+      if (_disposed || !mounted) return;
+      setState(() => _deleting = false);
+      showErrorBanner(
+        context,
+        'Seite löschen fehlgeschlagen: ${friendlyApiMessage(e)}',
+      );
+      return;
+    }
+    if (_disposed || !mounted) return;
+    setState(() => _waitingForServer = true);
+    await _pollUntilPageRemoved(oldCount: count, oldPage: page);
+  }
+
+  Future<void> _pollUntilPageRemoved({
+    required int oldCount,
+    required int oldPage,
+  }) async {
+    final deadline = DateTime.now().add(_deletePollTimeout);
+    final expectedCount = oldCount - 1;
+    while (!_disposed && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(_deletePollInterval);
+      if (_disposed) return;
+      try {
+        final result = await _downloadPdf(suffix: '_${++_downloadSeq}');
+        if (_disposed) {
+          if (result != null) {
+            await result.pdf.close();
+            await _tryDelete(result.file);
+          }
+          return;
+        }
+        if (result == null) continue;
+        if (result.pdf.pagesCount == expectedCount) {
+          await _swapPdf(
+            result.pdf,
+            result.file,
+            targetPage: math.min(oldPage, expectedCount),
+          );
+          return;
+        }
+        await result.pdf.close();
+        await _tryDelete(result.file);
+      } on Exception {
+        // Keep polling while Paperless rewrites the document.
+      }
+    }
+    if (_disposed || !mounted) return;
+    setState(() {
+      _deleting = false;
+      _waitingForServer = false;
+      _deleteTimedOut = true;
+    });
+    showErrorBanner(
+      context,
+      'Paperless hat die Seite noch nicht entfernt. '
+      'Bitte später in Paperless prüfen.',
+    );
+  }
+
+  Future<void> _closeAndDelete(PdfDocument pdf, File? file) async {
+    try {
+      await pdf.close();
+    } on Exception {
+      // Closing a discarded document is best-effort.
+    }
+    if (file != null) await _tryDelete(file);
+  }
+
+  Future<void> _swapPdf(
+    PdfDocument newPdf,
+    File newFile, {
+    required int targetPage,
+  }) async {
+    final bytes = await _renderPdfPage(newPdf, targetPage);
+    if (_disposed) {
+      await _closeAndDelete(newPdf, newFile);
+      return;
+    }
+    if (bytes != null && mounted) {
+      await precacheImage(MemoryImage(bytes), context);
+    }
+    if (_disposed) {
+      await _closeAndDelete(newPdf, newFile);
+      return;
+    }
+    final oldPdf = _pdf;
+    final oldFile = _pdfFile;
+    setState(() {
+      _pdf = newPdf;
+      _pdfFile = newFile;
+      _pages.clear();
+      _renders.clear();
+      if (bytes != null) _pages[targetPage] = bytes;
+      _page = targetPage;
+      _deleting = false;
+      _waitingForServer = false;
+    });
+    if (oldPdf != null) {
+      unawaited(_closeAndDelete(oldPdf, oldFile));
+    }
+    if (targetPage < newPdf.pagesCount) {
+      unawaited(_renderPage(targetPage + 1));
+    }
+    if (targetPage > 1) {
+      unawaited(_renderPage(targetPage - 1));
+    }
   }
 
   @override
@@ -832,6 +1024,8 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
     final tokens = AppTokens.of(context);
     final api = ref.watch(paperlessApiProvider);
     final count = _pdf?.pagesCount ?? 1;
+    final canDelete =
+        _pdf != null && count > 1 && !_deleting && !_deleteTimedOut;
     final bytes = _pages[_page];
     final ImageProvider imageProvider = bytes != null
         ? MemoryImage(bytes)
@@ -859,7 +1053,28 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
             ),
           );
 
-    return GestureDetector(
+    final deleteButton = IconButton(
+      onPressed: canDelete ? _deleteCurrentPage : null,
+      tooltip: 'Seite löschen',
+      iconSize: 28,
+      color: tokens.stamp.withValues(alpha: 0.85),
+      icon: SizedBox(
+        width: 28,
+        height: 28,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            const Icon(Icons.insert_drive_file_outlined),
+            Transform.translate(
+              offset: const Offset(0, 3),
+              child: const Icon(Icons.close, size: 13),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final preview = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapUp: widget.interactive && count > 1
           ? (d) => _show(
@@ -906,6 +1121,46 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
                         ],
                       ),
                     ),
+                  if (_waitingForServer)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: ColoredBox(
+                          color: tokens.paper.withValues(alpha: 0.65),
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: Spacing.lg,
+                                vertical: Spacing.md,
+                              ),
+                              decoration: BoxDecoration(
+                                color: tokens.card,
+                                borderRadius: BorderRadius.circular(Radii.md),
+                                border: Border.all(color: tokens.line),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                  const SizedBox(width: Spacing.md),
+                                  Text(
+                                    'Seite wird entfernt…',
+                                    style: _CardStyle.meta(
+                                      context,
+                                    )?.copyWith(color: tokens.ink),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -924,6 +1179,13 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
           ),
         ],
       ),
+    );
+
+    return Column(
+      children: [
+        Expanded(child: preview),
+        if (widget.footer != null) widget.footer!(deleteButton),
+      ],
     );
   }
 }

@@ -652,6 +652,20 @@ class PaperlessApi {
     );
   }
 
+  /// Delete 1-indexed [pages] from a single document.
+  ///
+  /// Uses the legacy bulk_edit `delete_pages` method (accepted on 2.x and 3.x
+  /// at API v9; the 3.x-only replacement is `/api/documents/edit_pdf/`).
+  /// Runs asynchronously on the server and requires the caller to own the
+  /// document (otherwise 403).
+  Future<void> deletePages(int documentId, List<int> pages) async {
+    await bulkEdit(
+      documents: [documentId],
+      method: 'delete_pages',
+      parameters: {'pages': pages},
+    );
+  }
+
   // Share Links
 
   /// Get share links for a document.
