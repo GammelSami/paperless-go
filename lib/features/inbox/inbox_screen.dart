@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dio/dio.dart';
@@ -14,6 +12,7 @@ import 'package:pdfx/pdfx.dart';
 import '../../core/api/api_error_mapper.dart';
 import '../../core/api/api_providers.dart';
 import '../../core/api/download_file_type.dart';
+import '../../core/api/server_capabilities.dart';
 import '../../core/design_tokens.dart';
 import '../../core/models/custom_field.dart';
 import '../../core/models/document.dart';
@@ -80,6 +79,20 @@ class InboxScreen extends ConsumerWidget {
   }
 }
 
+/// Revert the last accepted swipe; the document returns on top of the stack.
+Future<void> _undoLastSwipe(BuildContext context, WidgetRef ref) async {
+  try {
+    await ref.read(inboxNotifierProvider.notifier).undoLastAccept();
+  } on DioException catch (e) {
+    if (context.mounted) {
+      showErrorBanner(
+        context,
+        'Rückgängig fehlgeschlagen: ${friendlyApiMessage(e)}',
+      );
+    }
+  }
+}
+
 class _CardStack extends ConsumerStatefulWidget {
   const _CardStack({required this.documents});
 
@@ -88,6 +101,8 @@ class _CardStack extends ConsumerStatefulWidget {
   @override
   ConsumerState<_CardStack> createState() => _CardStackState();
 }
+
+enum _DeletePagesChoice { undo, confirm }
 
 class _CardStackState extends ConsumerState<_CardStack>
     with SingleTickerProviderStateMixin {
@@ -100,14 +115,27 @@ class _CardStackState extends ConsumerState<_CardStack>
   Animation<Offset>? _animation;
   Offset _drag = Offset.zero;
   bool _busy = false;
+  int? _marksDocId;
+  final _markedPages = <int>{};
 
   @override
   void initState() {
     super.initState();
+    _marksDocId = widget.documents.first.id;
     _controller.addListener(() {
       final a = _animation;
       if (a != null) setState(() => _drag = a.value);
     });
+  }
+
+  @override
+  void didUpdateWidget(_CardStack oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final activeId = widget.documents.first.id;
+    if (_marksDocId != activeId) {
+      _marksDocId = activeId;
+      _markedPages.clear();
+    }
   }
 
   @override
@@ -160,8 +188,15 @@ class _CardStackState extends ConsumerState<_CardStack>
                   child: _InboxCard(
                     document: active,
                     onAccept: () => _accept(active),
+                    onUndo: ref.read(inboxNotifierProvider.notifier).canUndo
+                        ? () => _undoLastSwipe(context, ref)
+                        : null,
                     onEdit: () => _openEditSheet(active),
                     onDetails: () => context.push('/documents/${active.id}'),
+                    markedPages: _marksDocId == active.id
+                        ? Set.of(_markedPages)
+                        : const {},
+                    onToggleMark: (page) => _toggleMark(active.id, page),
                     accepting: progress > 0.15,
                   ),
                 ),
@@ -194,11 +229,90 @@ class _CardStackState extends ConsumerState<_CardStack>
     }, onError: (_) => _animation = null);
   }
 
-  Future<void> _snapBack() => _animateTo(Offset.zero);
+  Future<void> _snapBack() =>
+      _drag == Offset.zero ? Future.value() : _animateTo(Offset.zero);
+
+  void _toggleMark(int docId, int page) {
+    if (_busy) return;
+    setState(() {
+      if (_marksDocId != docId) {
+        _marksDocId = docId;
+        _markedPages.clear();
+      }
+      if (!_markedPages.remove(page)) {
+        _markedPages.add(page);
+      }
+    });
+  }
+
+  Future<_DeletePagesChoice?> _confirmDeleteMarkedPages(List<int> pages) {
+    final n = pages.length;
+    final title = n == 1 ? '1 Seite löschen?' : '$n Seiten löschen?';
+    final hasVersions =
+        ref.read(effectiveServerCapabilitiesProvider).version != null;
+    final versionNote = hasVersions
+        ? 'Die alte Fassung bleibt in Paperless unter „Versionen“ erhalten.'
+        : 'Paperless überschreibt die Datei, das lässt sich nicht rückgängig machen.';
+    final which = n == 1
+        ? 'Seite ${pages.first} wird'
+        : 'Seiten ${pages.take(n - 1).join(', ')} und ${pages.last} werden';
+    final content = '$which beim Annehmen entfernt. $versionNote';
+    return showDialog<_DeletePagesChoice>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(content),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, _DeletePagesChoice.undo),
+            child: const Text('Rückgängig'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, _DeletePagesChoice.confirm),
+            child: const Text('Löschen & annehmen'),
+          ),
+        ],
+      ),
+    );
+  }
 
   Future<void> _accept(Document doc) async {
     if (_busy) return;
     setState(() => _busy = true);
+
+    final marked = _marksDocId == doc.id && _markedPages.isNotEmpty
+        ? (_markedPages.toList()..sort())
+        : const <int>[];
+    if (marked.isNotEmpty) {
+      final choice = await _confirmDeleteMarkedPages(marked);
+      if (!mounted) return;
+      if (choice != _DeletePagesChoice.confirm) {
+        if (choice == _DeletePagesChoice.undo) {
+          setState(() => _markedPages.clear());
+        }
+        await _snapBack();
+        if (mounted) setState(() => _busy = false);
+        return;
+      }
+      try {
+        await ref.read(paperlessApiProvider).deletePages(doc.id, marked);
+      } on DioException catch (e) {
+        if (!mounted) return;
+        await _snapBack();
+        if (!mounted) return;
+        setState(() => _busy = false);
+        showErrorBanner(
+          context,
+          'Seiten löschen fehlgeschlagen: ${friendlyApiMessage(e)}',
+        );
+        return;
+      }
+      if (!mounted) return;
+      if (_marksDocId == doc.id) {
+        setState(() => _markedPages.clear());
+      }
+    }
+
     final width = MediaQuery.sizeOf(context).width;
     // Fork: let the fly-out finish before touching the offset; resetting it
     // mid-animation left the next card stuck off-screen (and, on failure,
@@ -265,24 +379,32 @@ abstract final class _CardStyle {
 /// for paging (right half = next page, left half = previous), so the thumb
 /// never has to reach the top. The info block is as tall as its content and
 /// only scrolls past 60 % of the card; the page gets everything else.
-/// Only the bottom row acts: pencil = quick edit, page-x = delete current page,
-/// dates = full detail view, ✓ accepts.
+/// Only the bottom row acts: pencil = quick edit, page-x = mark current page
+/// for deletion (applied on accept), dates = full detail view, ✓ accepts.
 class _InboxCard extends ConsumerWidget {
   const _InboxCard({
     required this.document,
     this.onAccept,
+    this.onUndo,
     this.onEdit,
     this.onDetails,
+    this.markedPages = const {},
+    this.onToggleMark,
     this.dimmed = false,
     this.accepting = false,
   });
 
   final Document document;
   final VoidCallback? onAccept;
+
+  /// Reverts the last swipe; null disables it (nothing to undo).
+  final VoidCallback? onUndo;
   final VoidCallback? onEdit;
 
   /// Dates in the button row open the full detail view (all settings).
   final VoidCallback? onDetails;
+  final Set<int> markedPages;
+  final ValueChanged<int>? onToggleMark;
   final bool dimmed;
   final bool accepting;
 
@@ -333,6 +455,8 @@ class _InboxCard extends ConsumerWidget {
             key: ValueKey(document.id),
             document: document,
             interactive: !dimmed,
+            markedPages: dimmed ? const {} : markedPages,
+            onToggleMark: dimmed ? null : onToggleMark,
             maxInfoHeight: box.maxHeight * 0.6,
             info: _CardInfo(document: document),
             footer: dimmed
@@ -378,6 +502,12 @@ class _InboxCard extends ConsumerWidget {
                               ),
                             ),
                           ),
+                        ),
+                        IconButton(
+                          onPressed: onUndo,
+                          tooltip: 'Rückgängig',
+                          iconSize: 28,
+                          icon: const Icon(Icons.undo),
                         ),
                         IconButton.filled(
                           onPressed: onAccept,
@@ -729,6 +859,8 @@ class _PagedPreview extends ConsumerStatefulWidget {
     required this.interactive,
     required this.info,
     required this.maxInfoHeight,
+    this.markedPages = const {},
+    this.onToggleMark,
     this.footer,
   });
 
@@ -736,6 +868,8 @@ class _PagedPreview extends ConsumerStatefulWidget {
   final bool interactive;
   final Widget info;
   final double maxInfoHeight;
+  final Set<int> markedPages;
+  final ValueChanged<int>? onToggleMark;
   final Widget Function(Widget deletePageButton)? footer;
 
   @override
@@ -743,18 +877,10 @@ class _PagedPreview extends ConsumerStatefulWidget {
 }
 
 class _PagedPreviewState extends ConsumerState<_PagedPreview> {
-  static const _deletePollInterval = Duration(seconds: 3);
-  static const _deletePollTimeout = Duration(minutes: 2);
-
   PdfDocument? _pdf;
-  File? _pdfFile;
   final _pages = <int, Uint8List>{};
   final _renders = <int, Future<Uint8List?>>{};
   int _page = 1;
-  int _downloadSeq = 0;
-  bool _deleting = false;
-  bool _waitingForServer = false;
-  bool _deleteTimedOut = false;
   bool _disposed = false;
 
   @override
@@ -769,48 +895,30 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
     if (widget.interactive && !old.interactive && _pdf == null) _open();
   }
 
-  Future<({PdfDocument pdf, File file})?> _downloadPdf({
-    String suffix = '',
-  }) async {
+  Future<PdfDocument?> _downloadPdf() async {
     final api = ref.read(paperlessApiProvider);
     final dir = await getTemporaryDirectory();
     final id = widget.document.id;
     final file = await api.downloadDocumentTyped(
       id,
-      (ext) => '${dir.path}/inbox_$id$suffix.$ext',
+      (ext) => '${dir.path}/inbox_$id.$ext',
     );
-    if (_disposed) {
-      if (suffix.isNotEmpty) await _tryDelete(file);
-      return null;
-    }
-    if (!isPdfFile(file.path)) return null;
+    if (_disposed || !isPdfFile(file.path)) return null;
     final pdf = await PdfDocument.openFile(file.path);
     if (_disposed) {
       await pdf.close();
-      if (suffix.isNotEmpty) await _tryDelete(file);
       return null;
     }
-    return (pdf: pdf, file: file);
-  }
-
-  Future<void> _tryDelete(File file) async {
-    try {
-      if (await file.exists()) await file.delete();
-    } on FileSystemException {
-      // Stale temp file; ignore cleanup errors.
-    }
+    return pdf;
   }
 
   Future<void> _open() async {
     try {
-      final result = await _downloadPdf();
-      if (_disposed || result == null) return;
-      setState(() {
-        _pdf = result.pdf;
-        _pdfFile = result.file;
-      });
+      final pdf = await _downloadPdf();
+      if (_disposed || pdf == null) return;
+      setState(() => _pdf = pdf);
       await _show(1);
-      for (var page = 2; page <= result.pdf.pagesCount && page <= 3; page++) {
+      for (var page = 2; page <= pdf.pagesCount && page <= 3; page++) {
         unawaited(_renderPage(page));
       }
     } on Exception {
@@ -865,153 +973,6 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
     });
   }
 
-  Future<bool?> _confirmDeletePage(int page, int count) {
-    return showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Seite $page von $count löschen?'),
-        content: const Text(
-          'Paperless entfernt die Seite aus dem Dokument. '
-          'Das dauert ein paar Sekunden.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Abbrechen'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Löschen'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _deleteCurrentPage() async {
-    final pdf = _pdf;
-    if (pdf == null || pdf.pagesCount <= 1 || _deleting || _deleteTimedOut) {
-      return;
-    }
-    final page = _page;
-    final count = pdf.pagesCount;
-    final confirmed = await _confirmDeletePage(page, count);
-    if (_disposed || !mounted || confirmed != true) return;
-
-    setState(() => _deleting = true);
-    try {
-      await ref.read(paperlessApiProvider).deletePages(widget.document.id, [
-        page,
-      ]);
-    } on DioException catch (e) {
-      if (_disposed || !mounted) return;
-      setState(() => _deleting = false);
-      showErrorBanner(
-        context,
-        'Seite löschen fehlgeschlagen: ${friendlyApiMessage(e)}',
-      );
-      return;
-    }
-    if (_disposed || !mounted) return;
-    setState(() => _waitingForServer = true);
-    await _pollUntilPageRemoved(oldCount: count, oldPage: page);
-  }
-
-  Future<void> _pollUntilPageRemoved({
-    required int oldCount,
-    required int oldPage,
-  }) async {
-    final deadline = DateTime.now().add(_deletePollTimeout);
-    final expectedCount = oldCount - 1;
-    while (!_disposed && DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(_deletePollInterval);
-      if (_disposed) return;
-      try {
-        final result = await _downloadPdf(suffix: '_${++_downloadSeq}');
-        if (_disposed) {
-          if (result != null) {
-            await result.pdf.close();
-            await _tryDelete(result.file);
-          }
-          return;
-        }
-        if (result == null) continue;
-        if (result.pdf.pagesCount == expectedCount) {
-          await _swapPdf(
-            result.pdf,
-            result.file,
-            targetPage: math.min(oldPage, expectedCount),
-          );
-          return;
-        }
-        await result.pdf.close();
-        await _tryDelete(result.file);
-      } on Exception {
-        // Keep polling while Paperless rewrites the document.
-      }
-    }
-    if (_disposed || !mounted) return;
-    setState(() {
-      _deleting = false;
-      _waitingForServer = false;
-      _deleteTimedOut = true;
-    });
-    showErrorBanner(
-      context,
-      'Paperless hat die Seite noch nicht entfernt. '
-      'Bitte später in Paperless prüfen.',
-    );
-  }
-
-  Future<void> _closeAndDelete(PdfDocument pdf, File? file) async {
-    try {
-      await pdf.close();
-    } on Exception {
-      // Closing a discarded document is best-effort.
-    }
-    if (file != null) await _tryDelete(file);
-  }
-
-  Future<void> _swapPdf(
-    PdfDocument newPdf,
-    File newFile, {
-    required int targetPage,
-  }) async {
-    final bytes = await _renderPdfPage(newPdf, targetPage);
-    if (_disposed) {
-      await _closeAndDelete(newPdf, newFile);
-      return;
-    }
-    if (bytes != null && mounted) {
-      await precacheImage(MemoryImage(bytes), context);
-    }
-    if (_disposed) {
-      await _closeAndDelete(newPdf, newFile);
-      return;
-    }
-    final oldPdf = _pdf;
-    final oldFile = _pdfFile;
-    setState(() {
-      _pdf = newPdf;
-      _pdfFile = newFile;
-      _pages.clear();
-      _renders.clear();
-      if (bytes != null) _pages[targetPage] = bytes;
-      _page = targetPage;
-      _deleting = false;
-      _waitingForServer = false;
-    });
-    if (oldPdf != null) {
-      unawaited(_closeAndDelete(oldPdf, oldFile));
-    }
-    if (targetPage < newPdf.pagesCount) {
-      unawaited(_renderPage(targetPage + 1));
-    }
-    if (targetPage > 1) {
-      unawaited(_renderPage(targetPage - 1));
-    }
-  }
-
   @override
   void dispose() {
     _disposed = true;
@@ -1024,8 +985,12 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
     final tokens = AppTokens.of(context);
     final api = ref.watch(paperlessApiProvider);
     final count = _pdf?.pagesCount ?? 1;
-    final canDelete =
-        _pdf != null && count > 1 && !_deleting && !_deleteTimedOut;
+    final isMarked = widget.markedPages.contains(_page);
+    final canToggleMark =
+        widget.onToggleMark != null &&
+        _pdf != null &&
+        count > 1 &&
+        (isMarked || widget.markedPages.length < count - 1);
     final bytes = _pages[_page];
     final ImageProvider imageProvider = bytes != null
         ? MemoryImage(bytes)
@@ -1054,24 +1019,26 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
           );
 
     final deleteButton = IconButton(
-      onPressed: canDelete ? _deleteCurrentPage : null,
-      tooltip: 'Seite löschen',
+      onPressed: canToggleMark ? () => widget.onToggleMark!(_page) : null,
+      tooltip: isMarked ? 'Seite behalten' : 'Seite zum Löschen markieren',
       iconSize: 28,
       color: tokens.stamp.withValues(alpha: 0.85),
-      icon: SizedBox(
-        width: 28,
-        height: 28,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            const Icon(Icons.insert_drive_file_outlined),
-            Transform.translate(
-              offset: const Offset(0, 3),
-              child: const Icon(Icons.close, size: 13),
+      icon: isMarked
+          ? const Icon(Icons.restore_page_outlined)
+          : SizedBox(
+              width: 28,
+              height: 28,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  const Icon(Icons.insert_drive_file_outlined),
+                  Transform.translate(
+                    offset: const Offset(0, 3),
+                    child: const Icon(Icons.close, size: 13),
+                  ),
+                ],
+              ),
             ),
-          ],
-        ),
-      ),
     );
 
     final preview = GestureDetector(
@@ -1096,6 +1063,49 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
                 fit: StackFit.expand,
                 children: [
                   DocumentPaper(child: image),
+                  if (isMarked)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: ColoredBox(
+                          color: tokens.paper.withValues(alpha: 0.65),
+                          child: Center(
+                            child: Container(
+                              margin: const EdgeInsets.symmetric(
+                                horizontal: Spacing.lg,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: Spacing.lg,
+                                vertical: Spacing.md,
+                              ),
+                              decoration: BoxDecoration(
+                                color: tokens.card,
+                                borderRadius: BorderRadius.circular(Radii.md),
+                                border: Border.all(color: tokens.line),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.delete_outline,
+                                    size: 18,
+                                    color: tokens.stamp,
+                                  ),
+                                  const SizedBox(width: Spacing.sm),
+                                  Flexible(
+                                    child: Text(
+                                      'Wird beim Annehmen gelöscht',
+                                      style: _CardStyle.meta(
+                                        context,
+                                      )?.copyWith(color: tokens.ink),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   if (count > 1)
                     Positioned(
                       top: Spacing.sm,
@@ -1111,54 +1121,18 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
                                   horizontal: 2,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: tokens.ink.withValues(
-                                    alpha: i == _page ? 0.54 : 0.15,
-                                  ),
+                                  color: widget.markedPages.contains(i)
+                                      ? tokens.stamp.withValues(
+                                          alpha: i == _page ? 0.9 : 0.45,
+                                        )
+                                      : tokens.ink.withValues(
+                                          alpha: i == _page ? 0.54 : 0.15,
+                                        ),
                                   borderRadius: BorderRadius.circular(2),
                                 ),
                               ),
                             ),
                         ],
-                      ),
-                    ),
-                  if (_waitingForServer)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: ColoredBox(
-                          color: tokens.paper.withValues(alpha: 0.65),
-                          child: Center(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: Spacing.lg,
-                                vertical: Spacing.md,
-                              ),
-                              decoration: BoxDecoration(
-                                color: tokens.card,
-                                borderRadius: BorderRadius.circular(Radii.md),
-                                border: Border.all(color: tokens.line),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  ),
-                                  const SizedBox(width: Spacing.md),
-                                  Text(
-                                    'Seite wird entfernt…',
-                                    style: _CardStyle.meta(
-                                      context,
-                                    )?.copyWith(color: tokens.ink),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
                       ),
                     ),
                 ],
@@ -1190,12 +1164,14 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
   }
 }
 
-class _EmptyInbox extends StatelessWidget {
+class _EmptyInbox extends ConsumerWidget {
   const _EmptyInbox();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final tokens = AppTokens.of(context);
+    ref.watch(inboxNotifierProvider);
+    final canUndo = ref.read(inboxNotifierProvider.notifier).canUndo;
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1219,6 +1195,12 @@ class _EmptyInbox extends StatelessWidget {
             icon: const Icon(Icons.document_scanner_outlined, size: 18),
             label: const Text('Scan something'),
           ),
+          if (canUndo)
+            TextButton.icon(
+              onPressed: () => _undoLastSwipe(context, ref),
+              icon: const Icon(Icons.undo, size: 18),
+              label: const Text('Letzten Swipe rückgängig'),
+            ),
         ],
       ),
     );

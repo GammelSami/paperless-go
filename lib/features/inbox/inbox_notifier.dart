@@ -120,8 +120,8 @@ class InboxNotifier extends _$InboxNotifier {
   /// correspondent, and document type in a single update that also strips the
   /// inbox tags (so accepting files the document out of the inbox).
   ///
-  /// Returns the document's previous values for those fields so the caller
-  /// can offer Undo via [undoAccept]. Throws on API failure. A concurrent
+  /// Returns the document's previous values for those fields; the accept is
+  /// also pushed onto the undo stack ([undoLastAccept]). Throws on API failure. A concurrent
   /// accept/remove in flight for the same document is a no-op returning null.
   Future<Map<String, dynamic>?> acceptSuggestions(
     Document doc,
@@ -156,6 +156,7 @@ class InboxNotifier extends _$InboxNotifier {
       }
 
       await api.updateDocument(doc.id, data);
+      _undo.add((doc, previous));
 
       final current = state.valueOrNull;
       if (current != null) {
@@ -172,12 +173,34 @@ class InboxNotifier extends _$InboxNotifier {
     }
   }
 
-  /// Revert a previously accepted document to [previous] (from
-  /// [acceptSuggestions]) and reload the inbox so it reappears.
-  Future<void> undoAccept(int documentId, Map<String, dynamic> previous) async {
-    final api = ref.read(paperlessApiProvider);
-    await api.updateDocument(documentId, previous);
-    ref.invalidateSelf();
+  /// Accepted documents, newest last, so swipes can be undone in order.
+  final List<(Document, Map<String, dynamic>)> _undo = [];
+
+  bool _undoing = false;
+
+  bool get canUndo => _undo.isNotEmpty;
+
+  /// Revert the most recent accept and put that document back on top of the
+  /// stack. Page deletions sent with it are not reverted (Paperless 3.x keeps
+  /// the old file under "Versionen"). Throws on API failure, keeping the entry.
+  Future<void> undoLastAccept() async {
+    if (_undoing || _undo.isEmpty) return;
+    _undoing = true;
+    final (doc, previous) = _undo.last;
+    try {
+      await ref.read(paperlessApiProvider).updateDocument(doc.id, previous);
+      _undo.removeLast();
+    } finally {
+      _undoing = false;
+    }
+    final current = state.valueOrNull;
+    if (current == null) return;
+    state = AsyncData(
+      current.copyWith(
+        documents: [doc, ...current.documents.where((d) => d.id != doc.id)],
+        totalCount: current.totalCount + 1,
+      ),
+    );
   }
 
   /// Remove a document from inbox by removing inbox tags.
