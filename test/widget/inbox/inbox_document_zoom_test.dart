@@ -250,4 +250,69 @@ void main() {
     expect(pages, 2);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('zoom survives undecoded image swap mid-pinch (M3) and preserves child state (M4)', (
+    tester,
+  ) async {
+    final p1 = (await tester.runAsync(_pageImage))!;
+    final p2 = (await tester.runAsync(_pageImage))!;
+    var inits = 0;
+
+    Widget app(ImageProvider p) => MaterialApp(
+      home: Center(
+        child: SizedBox(
+          width: 200,
+          height: 200,
+          child: InboxDocumentZoom(
+            image: p,
+            child: _InitProbe(() => inits++),
+          ),
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(app(p1));
+    await tester.runAsync(
+      () => precacheImage(p1, tester.element(find.byType(InboxDocumentZoom))),
+    );
+    await tester.pumpAndSettle();
+
+    final c = tester.getCenter(find.byType(InboxDocumentZoom));
+    final a = await tester.startGesture(c - const Offset(20, 0), pointer: 1);
+    final b = await tester.startGesture(c + const Offset(20, 0), pointer: 2);
+    for (var i = 0; i < 8; i++) {
+      await a.moveBy(const Offset(-6, 0));
+      await b.moveBy(const Offset(6, 0));
+      await tester.pump();
+    }
+    expect(find.byKey(const ValueKey('document-zoom-image')), findsOneWidget);
+
+    await tester.pumpWidget(app(p2));
+    expect(tester.takeException(), isNull);
+
+    await a.up();
+    await b.up();
+    await tester.pumpAndSettle();
+    expect(inits, 1, reason: 'child State must not remount when zoom hides it');
+  });
+}
+
+class _InitProbe extends StatefulWidget {
+  const _InitProbe(this.onInit);
+  final VoidCallback onInit;
+
+  @override
+  State<_InitProbe> createState() => _InitProbeState();
+}
+
+class _InitProbeState extends State<_InitProbe> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      const ColoredBox(color: Colors.blue, child: SizedBox.expand());
 }

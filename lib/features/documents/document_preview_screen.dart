@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pdfx/pdfx.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../core/api/api_providers.dart';
 import '../../core/api/api_error_mapper.dart';
 import '../../core/api/download_file_type.dart';
+import '../../core/services/document_pdf_cache.dart';
 
 /// What the download turned out to be.
 sealed class _Preview {
@@ -45,10 +45,9 @@ class _DocumentPreviewScreenState extends ConsumerState<DocumentPreviewScreen> {
 
   Future<_Preview> _load() async {
     final api = ref.read(paperlessApiProvider);
-    final dir = await getTemporaryDirectory();
-    final file = await api.downloadDocumentTyped(
+    final file = await DocumentPdfCache.instance.getOrDownloadFile(
+      api,
       widget.documentId,
-      (extension) => '${dir.path}/preview_${widget.documentId}.$extension',
     );
     if (_disposed) throw Exception('Widget disposed during download');
     if (!isPdfFile(file.path)) return _OtherFile(file.path);

@@ -8,6 +8,7 @@ import '../database/cache_provider.dart';
 // logout() needs exportDestinationServiceProvider). Both sides are lazy
 // top-level finals, so there is no init-order hazard; constructing the
 // service inline here instead would make logout untestable with a fake SAF.
+import '../services/document_pdf_cache.dart';
 import '../services/export_destination_providers.dart';
 import 'auth_service.dart';
 import 'secure_storage.dart';
@@ -62,6 +63,11 @@ class AuthState extends _$AuthState {
 
   Future<void> logout() async {
     final authService = ref.read(authServiceProvider);
+    try {
+      await DocumentPdfCache.instance.clearAll();
+    } on Exception catch (e) {
+      debugPrint('Could not clear PDF cache on logout: $e');
+    }
     try {
       final cache = ref.read(cacheRepositoryProvider);
       await cache.clearServerCache();

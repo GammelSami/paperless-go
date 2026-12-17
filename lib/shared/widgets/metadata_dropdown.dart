@@ -55,10 +55,22 @@ class _MetadataDropdownState<T> extends State<MetadataDropdown<T>> {
   final _controller = TextEditingController();
   final _focus = FocusNode();
   bool _opening = false;
+  late List<T> _sortedItems;
+  late Set<String> _lowerNames;
+
+  void _rebuildSortedItems() {
+    final displayName = widget.displayName;
+    final keyed = [
+      for (final item in widget.items) (item, displayName(item).toLowerCase()),
+    ]..sort((a, b) => a.$2.compareTo(b.$2));
+    _sortedItems = [for (final k in keyed) k.$1];
+    _lowerNames = {for (final k in keyed) k.$2};
+  }
 
   @override
   void initState() {
     super.initState();
+    _rebuildSortedItems();
     // The "create" entry depends on the typed text.
     _controller.addListener(() {
       if (widget.onCreate != null && mounted) setState(() {});
@@ -68,6 +80,7 @@ class _MetadataDropdownState<T> extends State<MetadataDropdown<T>> {
     _focus.addListener(() {
       if (_focus.hasFocus) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
           _controller.selection = TextSelection(
             baseOffset: 0,
             extentOffset: _controller.text.length,
@@ -75,6 +88,14 @@ class _MetadataDropdownState<T> extends State<MetadataDropdown<T>> {
         });
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(MetadataDropdown<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.items, widget.items)) {
+      _rebuildSortedItems();
+    }
   }
 
   @override
@@ -98,19 +119,12 @@ class _MetadataDropdownState<T> extends State<MetadataDropdown<T>> {
     final T? effectiveValue = (value != null && items.contains(value))
         ? value
         : null;
-    final sorted = [...items]
-      ..sort(
-        (a, b) => displayName(
-          a,
-        ).toLowerCase().compareTo(displayName(b).toLowerCase()),
-      );
+    final sorted = _sortedItems;
     final typed = _controller.text.trim();
     final createLabel =
         w.onCreate != null &&
             typed.isNotEmpty &&
-            !items.any(
-              (i) => displayName(i).toLowerCase() == typed.toLowerCase(),
-            )
+            !_lowerNames.contains(typed.toLowerCase())
         ? 'Neu anlegen: „$typed“'
         : null;
     final entries = <DropdownMenuEntry<T?>>[

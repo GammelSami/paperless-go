@@ -8,19 +8,23 @@ class AnnotationPainter extends CustomPainter {
   final List<Stroke> strokes;
   final Stroke? activeStroke;
 
-  AnnotationPainter({required this.strokes, this.activeStroke});
+  AnnotationPainter({
+    required this.strokes,
+    this.activeStroke,
+    super.repaint,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
     for (final stroke in strokes) {
-      _drawStroke(canvas, stroke);
+      drawStroke(canvas, stroke);
     }
     if (activeStroke != null) {
-      _drawStroke(canvas, activeStroke!);
+      drawStroke(canvas, activeStroke!);
     }
   }
 
-  void _drawStroke(Canvas canvas, Stroke stroke) {
+  static void drawStroke(Canvas canvas, Stroke stroke) {
     switch (stroke.tool) {
       case AnnotationTool.pen:
         _drawFreehand(canvas, stroke);
@@ -33,7 +37,7 @@ class AnnotationPainter extends CustomPainter {
     }
   }
 
-  void _drawFreehand(Canvas canvas, Stroke stroke) {
+  static void _drawFreehand(Canvas canvas, Stroke stroke) {
     if (stroke.points.length < 2) return;
     final paint = Paint()
       ..color = stroke.color
@@ -50,7 +54,11 @@ class AnnotationPainter extends CustomPainter {
     canvas.drawPath(path, paint);
   }
 
-  void _drawRect(Canvas canvas, Stroke stroke, {required double opacity}) {
+  static void _drawRect(
+    Canvas canvas,
+    Stroke stroke, {
+    required double opacity,
+  }) {
     final rect = stroke.rect;
     if (rect == null) return;
     final paint = Paint()
@@ -62,4 +70,82 @@ class AnnotationPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant AnnotationPainter oldDelegate) =>
       strokes != oldDelegate.strokes || activeStroke != oldDelegate.activeStroke;
+}
+
+/// Lightweight mutable stroke controller for 120fps freehand drawing without
+/// rebuilding the widget tree or re-rasterizing committed strokes / PDF page.
+class ActiveStrokeNotifier extends ChangeNotifier {
+  AnnotationTool? _tool;
+  Color _color = Colors.black;
+  double _strokeWidth = 3.0;
+  final List<Offset> _points = [];
+
+  bool get isActive => _tool != null;
+
+  void start({
+    required AnnotationTool tool,
+    required Offset startPoint,
+    required Color color,
+    required double strokeWidth,
+  }) {
+    _tool = tool;
+    _color = color;
+    _strokeWidth = strokeWidth;
+    _points
+      ..clear()
+      ..add(startPoint);
+    notifyListeners();
+  }
+
+  void addPoint(Offset point) {
+    if (_tool == null) return;
+    _points.add(point);
+    notifyListeners();
+  }
+
+  Stroke? finish() {
+    final tool = _tool;
+    if (tool == null) return null;
+    final stroke = Stroke(
+      tool: tool,
+      points: List<Offset>.unmodifiable(_points),
+      color: _color,
+      strokeWidth: _strokeWidth,
+    );
+    _tool = null;
+    _points.clear();
+    notifyListeners();
+    return stroke;
+  }
+
+  Stroke? get currentStroke {
+    final tool = _tool;
+    if (tool == null) return null;
+    return Stroke(
+      tool: tool,
+      points: _points,
+      color: _color,
+      strokeWidth: _strokeWidth,
+    );
+  }
+}
+
+/// Paints only the currently drawn active stroke driven directly by
+/// [ActiveStrokeNotifier], bypassing widget rebuilds on every pointer move.
+class ActiveStrokePainter extends CustomPainter {
+  ActiveStrokePainter(this.notifier) : super(repaint: notifier);
+
+  final ActiveStrokeNotifier notifier;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = notifier.currentStroke;
+    if (stroke != null) {
+      AnnotationPainter.drawStroke(canvas, stroke);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant ActiveStrokePainter oldDelegate) =>
+      oldDelegate.notifier != notifier;
 }

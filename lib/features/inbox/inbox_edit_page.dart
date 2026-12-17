@@ -343,9 +343,18 @@ class _InboxEditPageState extends ConsumerState<InboxEditPage> {
 
   Future<void> _waitForKeyboard() async {
     var last = MediaQuery.viewInsetsOf(context).bottom;
+    // Fast path: if the keyboard is already open, wait just one frame to make
+    // sure it isn't mid-transition instead of burning 40ms of polling.
+    if (last > 0) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      final next = MediaQuery.viewInsetsOf(context).bottom;
+      if ((next - last).abs() < 1) return;
+      last = next;
+    }
     var stableFrames = 0;
     for (var i = 0; i < 40 && mounted; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await Future<void>.delayed(const Duration(milliseconds: 16));
       if (!mounted) return;
       final inset = MediaQuery.viewInsetsOf(context).bottom;
       stableFrames = inset > 0 && (inset - last).abs() < 1
@@ -645,24 +654,38 @@ class _InboxEditPageState extends ConsumerState<InboxEditPage> {
     }
   }
 
-  /// Saves only; accepting stays the ✓ on the card.
+  /// Saves optimistically in-place and returns immediately to the card;
+  /// accepting stays the ✓ on the card.
   Future<void> _save() async {
     final fieldDefs = ref.read(customFieldsProvider).valueOrNull ?? {};
     final data = _patch(fieldDefs);
     if (data == null) return;
     setState(() => _saving = true);
-    try {
-      await ref.read(paperlessApiProvider).updateDocument(_doc.id, data);
-      ref.invalidate(inboxNotifierProvider);
-      if (!mounted) return;
-      Navigator.pop(context);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _saving = false);
-      showErrorBanner(
-        context,
-        'Speichern fehlgeschlagen: ${friendlyApiMessage(e)}',
-      );
-    }
+
+    final rawFields = (data['custom_fields'] as List<Map<String, dynamic>>);
+    final optimisticFields = [
+      for (final f in rawFields)
+        CustomFieldInstance(field: f['field'] as int, value: f['value']),
+    ];
+    final createdIso = data['created'] as String?;
+    final optimisticDoc = _doc.copyWith(
+      title: data['title'] as String,
+      correspondent: data['correspondent'] as int?,
+      documentType: data['document_type'] as int?,
+      storagePath: data['storage_path'] as int?,
+      tags: List<int>.from(data['tags'] as List<int>),
+      created: createdIso != null
+          ? DateTime.tryParse(createdIso) ?? _doc.created
+          : _doc.created,
+      customFields: optimisticFields,
+    );
+
+    ref.read(inboxNotifierProvider.notifier).editDocumentOptimistic(
+      original: _doc,
+      optimisticDoc: optimisticDoc,
+      patch: data,
+    );
+    if (!mounted) return;
+    Navigator.pop(context);
   }
 }

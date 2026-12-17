@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api/api_providers.dart';
@@ -5,6 +6,7 @@ import '../../core/design_tokens.dart';
 import '../../core/models/storage_path.dart';
 import '../../core/models/tag.dart';
 import '../../core/api/api_error_mapper.dart';
+import '../../core/services/document_pdf_cache.dart';
 import '../../shared/widgets/metadata_sheet.dart';
 
 /// Floating action bar shown during multi-select mode.
@@ -349,6 +351,11 @@ class BulkActionBar extends ConsumerWidget {
           method: 'merge',
           parameters: {'metadata_document_id': docIds.first},
         );
+        for (final id in docIds) {
+          unawaited(
+            DocumentPdfCache.instance.markServerPdfMutated(api.baseUrl, id),
+          );
+        }
         if (!context.mounted) return;
         onClearSelection();
         onRefresh();
@@ -396,11 +403,17 @@ class BulkActionBar extends ConsumerWidget {
       final count = selectedIds.length;
       try {
         final api = ref.read(paperlessApiProvider);
+        final rotatedIds = selectedIds.toList();
         await api.bulkEdit(
-          documents: selectedIds.toList(),
+          documents: rotatedIds,
           method: 'rotate',
           parameters: {'degrees': degrees},
         );
+        for (final id in rotatedIds) {
+          unawaited(
+            DocumentPdfCache.instance.markServerPdfMutated(api.baseUrl, id),
+          );
+        }
         if (!context.mounted) return;
         onClearSelection();
         onRefresh();
@@ -444,7 +457,13 @@ class BulkActionBar extends ConsumerWidget {
       final count = selectedIds.length;
       try {
         final api = ref.read(paperlessApiProvider);
-        await api.reprocessDocuments(selectedIds.toList());
+        final reprocessIds = selectedIds.toList();
+        await api.reprocessDocuments(reprocessIds);
+        for (final id in reprocessIds) {
+          unawaited(
+            DocumentPdfCache.instance.markServerPdfMutated(api.baseUrl, id),
+          );
+        }
         if (!context.mounted) return;
         onClearSelection();
         ScaffoldMessenger.of(context).showSnackBar(

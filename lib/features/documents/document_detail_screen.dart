@@ -1,14 +1,15 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/thumbnail_cache.dart';
 import 'package:go_router/go_router.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:intl/intl.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../core/services/biometric_service.dart';
 import '../../core/services/document_lock_service.dart';
+import '../../core/services/document_pdf_cache.dart';
 import '../../core/services/pdf_tools_service.dart';
 import '../../core/api/api_providers.dart';
 import '../../core/api/thumbnail_cache_bust.dart';
@@ -641,11 +642,15 @@ class _DocumentDetailScreenState extends ConsumerState<DocumentDetailScreen> {
 
   Future<void> _rotate(BuildContext context, WidgetRef ref, int degrees) async {
     try {
-      await ref.read(paperlessApiProvider).bulkEdit(
+      final api = ref.read(paperlessApiProvider);
+      await api.bulkEdit(
             documents: [documentId],
             method: 'rotate',
             parameters: {'degrees': degrees},
           );
+      unawaited(
+        DocumentPdfCache.instance.markServerPdfMutated(api.baseUrl, documentId),
+      );
       // Re-fetch the document; its bumped `modified` cache-busts the preview
       // thumbnail URL (see the imageUrl below) so the rotated image reloads.
       ref.invalidate(documentDetailProvider(documentId));
@@ -772,11 +777,18 @@ class _DocumentDetailScreenState extends ConsumerState<DocumentDetailScreen> {
           final input = controller.text.trim();
           if (input.isEmpty) break;
           try {
-            await ref.read(paperlessApiProvider).bulkEdit(
+            final api = ref.read(paperlessApiProvider);
+            await api.bulkEdit(
                   documents: [documentId],
                   method: 'split',
                   parameters: {'pages': input},
                 );
+            unawaited(
+              DocumentPdfCache.instance.markServerPdfMutated(
+                api.baseUrl,
+                documentId,
+              ),
+            );
             ref.invalidate(documentsNotifierProvider);
             if (context.mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
@@ -793,11 +805,11 @@ class _DocumentDetailScreenState extends ConsumerState<DocumentDetailScreen> {
         }
       case 'annotate':
         try {
-          final dir = await getTemporaryDirectory();
-          final file = await ref.read(paperlessApiProvider).downloadDocumentTyped(
-                documentId,
-                (extension) => '${dir.path}/annotate_$documentId.$extension',
-              );
+          final api = ref.read(paperlessApiProvider);
+          final file = await DocumentPdfCache.instance.getOrDownloadFile(
+            api,
+            documentId,
+          );
           // An original Paperless never archived isn't a PDF (#43).
           ensurePdfFile(file.path, action: 'annotated');
           if (context.mounted) {

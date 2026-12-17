@@ -1,9 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -30,7 +30,10 @@ class AnnotateScreen extends ConsumerStatefulWidget {
 }
 
 class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
-  List<Uint8List> _pages = [];
+  final Map<int, RenderedPdfPage> _pages = {};
+  final Map<int, Future<RenderedPdfPage>> _inFlightPages = {};
+  final Map<int, String> _pageErrors = {};
+  int _pageCount = 0;
   bool _loading = true;
   String? _error;
 
@@ -40,68 +43,135 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
   double _penWidth = 3.0;
 
   final AnnotationState _annotationState = AnnotationState();
-  Stroke? _activeStroke;
+  final ActiveStrokeNotifier _activeStroke = ActiveStrokeNotifier();
 
   @override
   void initState() {
     super.initState();
-    _loadPages();
+    _loadInitialPage();
   }
 
-  Future<void> _loadPages() async {
+  @override
+  void dispose() {
+    _activeStroke.dispose();
+    super.dispose();
+  }
+
+  /// Progressive load: fetch page count + render page 0 off the UI thread so
+  /// the editor opens in ~60ms, then warm remaining pages in the background.
+  Future<void> _loadInitialPage() async {
     try {
-      final pages = await PdfRendererChannel.renderPages(
-        widget.pdfPath,
-        scale: 2.0,
-      );
-      if (mounted) {
+      final count = await PdfRendererChannel.getPageCount(widget.pdfPath);
+      if (!mounted) return;
+      if (count <= 0) {
         setState(() {
-          _pages = pages;
+          _pageCount = 0;
           _loading = false;
         });
+        return;
       }
-    } catch (e) {
+      final firstPage = await _ensurePageLoaded(0);
+      if (!mounted) return;
+      setState(() {
+        _pageCount = count;
+        _pages[0] = firstPage;
+        _loading = false;
+      });
+      if (count > 1) {
+        unawaited(_prefetchRemainingPages(count));
+      }
+    } on Exception catch (e) {
       if (mounted) {
         setState(() {
-          _error = e.toString();
+          _error = friendlyApiMessage(e, fallback: 'Failed to load PDF.');
           _loading = false;
         });
       }
     }
   }
 
+  Future<RenderedPdfPage> _ensurePageLoaded(int pageIndex) {
+    final existing = _pages[pageIndex];
+    if (existing != null) return Future.value(existing);
+    _pageErrors.remove(pageIndex);
+    return _inFlightPages.putIfAbsent(pageIndex, () async {
+      try {
+        final rendered = await PdfRendererChannel.renderPage(
+          widget.pdfPath,
+          pageIndex,
+          scale: 2.0,
+          format: 'jpeg',
+          quality: 90,
+        );
+        _pages[pageIndex] = rendered;
+        if (mounted && pageIndex == _currentPage) {
+          setState(() {});
+        }
+        return rendered;
+      } on Exception catch (e) {
+        _pageErrors[pageIndex] = friendlyApiMessage(
+          e,
+          fallback: 'Failed to render page.',
+        );
+        if (mounted && pageIndex == _currentPage) {
+          setState(() {});
+        }
+        rethrow;
+      } finally {
+        _inFlightPages.remove(pageIndex);
+      }
+    });
+  }
+
+  Future<void> _prefetchRemainingPages(int count) async {
+    for (var i = 1; i < count; i++) {
+      if (!mounted) return;
+      if (_pages.containsKey(i)) continue;
+      try {
+        await _ensurePageLoaded(i);
+      } on Exception {
+        // Best-effort prefetch; on-demand load shows retry UI if needed.
+      }
+    }
+  }
+
+  void _goToPage(int nextPage) {
+    if (nextPage < 0 || nextPage >= _pageCount || nextPage == _currentPage) {
+      return;
+    }
+    setState(() => _currentPage = nextPage);
+    if (!_pages.containsKey(nextPage)) {
+      unawaited(
+        _ensurePageLoaded(nextPage).catchError(
+          (Object _) => RenderedPdfPage(bytes: Uint8List(0), width: 0, height: 0),
+        ),
+      );
+    }
+  }
+
   void _onPanStart(DragStartDetails details) {
     final tool = _currentTool;
     if (tool == AnnotationTool.eraser) return;
-    setState(() {
-      _activeStroke = Stroke(
-        tool: tool,
-        points: [details.localPosition],
-        color: tool == AnnotationTool.redact ? Colors.black : _penColor,
-        strokeWidth: _penWidth,
-      );
-    });
+    _activeStroke.start(
+      tool: tool,
+      startPoint: details.localPosition,
+      color: tool == AnnotationTool.redact ? Colors.black : _penColor,
+      strokeWidth: _penWidth,
+    );
   }
 
   void _onPanUpdate(DragUpdateDetails details) {
-    if (_activeStroke == null) return;
-    setState(() {
-      _activeStroke = Stroke(
-        tool: _activeStroke!.tool,
-        points: [..._activeStroke!.points, details.localPosition],
-        color: _activeStroke!.color,
-        strokeWidth: _activeStroke!.strokeWidth,
-      );
-    });
+    if (!_activeStroke.isActive) return;
+    // Mutates points in-place and notifies only ActiveStrokePainter (120fps,
+    // zero setState rebuilds of AnnotateScreen or the background PDF image).
+    _activeStroke.addPoint(details.localPosition);
   }
 
   void _onPanEnd(DragEndDetails details) {
-    if (_activeStroke == null) return;
-    final stroke = _activeStroke!;
+    final stroke = _activeStroke.finish();
+    if (stroke == null) return;
     setState(() {
       _annotationState.addStroke(_currentPage, stroke);
-      _activeStroke = null;
-
     });
   }
 
@@ -110,7 +180,6 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
       if (_annotationState.canUndo) {
         setState(() {
           _annotationState.undo();
-    
         });
       }
     }
@@ -120,7 +189,6 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
     if (_annotationState.canUndo) {
       setState(() {
         _annotationState.undo();
-  
       });
     }
   }
@@ -129,26 +197,29 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
     if (_annotationState.canRedo) {
       setState(() {
         _annotationState.redo();
-  
       });
     }
   }
 
-  /// Flattens the annotations into a PDF written to a temp file.
+  /// Flattens the annotations into a PDF written to a temp file without
+  /// blocking the UI isolate. Unannotated pages pass their native JPEG bytes
+  /// straight through with zero decode/re-encode.
   Future<String> _renderAnnotatedPdf() async {
     final compositeImages = <Uint8List>[];
-    for (int i = 0; i < _pages.length; i++) {
+    for (int i = 0; i < _pageCount; i++) {
+      final page = await _ensurePageLoaded(i);
       final strokes = _annotationState.strokes(i);
-      final decoded = img.decodePng(_pages[i]);
-      final width = decoded?.width ?? 800;
-      final height = decoded?.height ?? 1200;
-      final composited = await compositePageImage(
-        pageImagePng: _pages[i],
-        strokes: strokes,
-        pageWidth: width,
-        pageHeight: height,
-      );
-      compositeImages.add(composited);
+      if (strokes.isEmpty) {
+        compositeImages.add(page.bytes);
+      } else {
+        final composited = await compositePageImage(
+          pageImagePng: page.bytes,
+          strokes: strokes,
+          pageWidth: page.width,
+          pageHeight: page.height,
+        );
+        compositeImages.add(composited);
+      }
     }
     final pdfBytes = await buildAnnotatedPdf(
       compositeImages: compositeImages,
@@ -215,6 +286,10 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final currentPageImage = _pages[_currentPage];
+    final currentPageError = _pageErrors[_currentPage];
+    final committedStrokes = _annotationState.strokes(_currentPage);
+
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -259,20 +334,21 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
                       const Icon(Icons.error_outline,
                           size: 48, color: Colors.white54),
                       const SizedBox(height: 16),
-                      Text(
+                      const Text(
                         'Failed to load PDF',
-                        style: const TextStyle(color: Colors.white),
+                        style: TextStyle(color: Colors.white),
                       ),
                       const SizedBox(height: 8),
                       Text(
                         _error!,
-                        style: const TextStyle(color: Colors.white54, fontSize: 12),
+                        style: const TextStyle(
+                            color: Colors.white54, fontSize: 12),
                         textAlign: TextAlign.center,
                       ),
                     ],
                   ),
                 )
-              : _pages.isEmpty
+              : _pageCount == 0
                   ? const Center(
                       child: Text(
                         'No pages found',
@@ -291,24 +367,92 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
-                                // PDF page image
-                                InteractiveViewer(
-                                  minScale: 0.5,
-                                  maxScale: 4.0,
-                                  child: Image.memory(
-                                    _pages[_currentPage],
-                                    fit: BoxFit.contain,
+                                // PDF page image cached on GPU so drawing never
+                                // re-rasterizes the page bitmap.
+                                RepaintBoundary(
+                                  child: InteractiveViewer(
+                                    minScale: 0.5,
+                                    maxScale: 4.0,
+                                    child: currentPageImage != null
+                                        ? Image.memory(
+                                            currentPageImage.bytes,
+                                            fit: BoxFit.contain,
+                                            gaplessPlayback: true,
+                                          )
+                                        : currentPageError != null
+                                            ? Center(
+                                                child: Column(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    const Icon(
+                                                      Icons.error_outline,
+                                                      size: 40,
+                                                      color: Colors.white54,
+                                                    ),
+                                                    const SizedBox(height: 8),
+                                                    Text(
+                                                      currentPageError,
+                                                      style: const TextStyle(
+                                                        color: Colors.white70,
+                                                      ),
+                                                      textAlign: TextAlign.center,
+                                                    ),
+                                                    const SizedBox(height: 12),
+                                                    FilledButton.tonal(
+                                                      onPressed: () {
+                                                        setState(() {
+                                                          _pageErrors.remove(
+                                                            _currentPage,
+                                                          );
+                                                        });
+                                                        unawaited(
+                                                          _ensurePageLoaded(
+                                                            _currentPage,
+                                                          ).catchError(
+                                                            (Object _) =>
+                                                                RenderedPdfPage(
+                                                              bytes:
+                                                                  Uint8List(0),
+                                                              width: 0,
+                                                              height: 0,
+                                                            ),
+                                                          ),
+                                                        );
+                                                      },
+                                                      child:
+                                                          const Text('Retry'),
+                                                    ),
+                                                  ],
+                                                ),
+                                              )
+                                            : const Center(
+                                                child:
+                                                    CircularProgressIndicator(),
+                                              ),
                                   ),
                                 ),
-                                // Annotation overlay
+                                // C1: ignoring: false intercepts pointer events
+                                // above InteractiveViewer so outer GestureDetector
+                                // draws strokes instead of InteractiveViewer
+                                // stealing drags (unless page errored and Retry
+                                // button needs taps).
                                 IgnorePointer(
-                                  ignoring: false,
+                                  ignoring: currentPageError != null,
                                   child: RepaintBoundary(
                                     child: CustomPaint(
                                       painter: AnnotationPainter(
-                                        strokes: _annotationState
-                                            .strokes(_currentPage),
-                                        activeStroke: _activeStroke,
+                                        strokes: committedStrokes,
+                                      ),
+                                      child: const SizedBox.expand(),
+                                    ),
+                                  ),
+                                ),
+                                // Active stroke repaints independently at 120fps.
+                                IgnorePointer(
+                                  child: RepaintBoundary(
+                                    child: CustomPaint(
+                                      painter: ActiveStrokePainter(
+                                        _activeStroke,
                                       ),
                                       child: const SizedBox.expand(),
                                     ),
@@ -319,7 +463,7 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
                           ),
                         ),
                         // Page navigation row
-                        if (_pages.length > 1)
+                        if (_pageCount > 1)
                           Container(
                             color: Colors.black,
                             padding: const EdgeInsets.symmetric(vertical: 4),
@@ -330,22 +474,19 @@ class _AnnotateScreenState extends ConsumerState<AnnotateScreen> {
                                   icon: const Icon(Icons.chevron_left,
                                       color: Colors.white),
                                   onPressed: _currentPage > 0
-                                      ? () => setState(
-                                          () => _currentPage--)
+                                      ? () => _goToPage(_currentPage - 1)
                                       : null,
                                 ),
                                 Text(
-                                  'Page ${_currentPage + 1} of ${_pages.length}',
+                                  'Page ${_currentPage + 1} of $_pageCount',
                                   style: const TextStyle(color: Colors.white),
                                 ),
                                 IconButton(
                                   icon: const Icon(Icons.chevron_right,
                                       color: Colors.white),
-                                  onPressed:
-                                      _currentPage < _pages.length - 1
-                                          ? () => setState(
-                                              () => _currentPage++)
-                                          : null,
+                                  onPressed: _currentPage < _pageCount - 1
+                                      ? () => _goToPage(_currentPage + 1)
+                                      : null,
                                 ),
                               ],
                             ),
@@ -463,18 +604,18 @@ class _ToolButton extends StatelessWidget {
             color: selected ? Colors.white24 : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
           ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: Colors.white, size: 22),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              style: const TextStyle(color: Colors.white70, fontSize: 10),
-            ),
-          ],
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: Colors.white, size: 22),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                style: const TextStyle(color: Colors.white70, fontSize: 10),
+              ),
+            ],
+          ),
         ),
-      ),
       ),
     );
   }
@@ -517,10 +658,10 @@ class _ColorPicker extends StatelessWidget {
                 color: color,
                 shape: BoxShape.circle,
                 border: selected
-                  ? Border.all(color: Colors.white, width: 2)
-                  : Border.all(color: Colors.white38, width: 1),
+                    ? Border.all(color: Colors.white, width: 2)
+                    : Border.all(color: Colors.white38, width: 1),
+              ),
             ),
-          ),
           ),
         );
       }).toList(),
