@@ -492,3 +492,4 @@ flutter run
 - **Null safety:** prefer `?.` / `??` over `!`; reserve `!` only where null is a programming error
 - **Commits:** conventional commits — `feat:`, `fix:`, `chore:`, `docs:`, `perf:`, `refactor:`
 - **Tests:** mirror source path under `test/unit/<feature>/`, named `*_test.dart`; run `flutter test` before committing
+- **Layout stress test:** every change to text or layout gets a widget test that pumps the real screen with: longest and shortest plausible text, optional fields empty, text scale 1.3, a non-linear `TextScaler` (Android 14+), bold system text, and a low screen. Assert no exception and that neighbours don't overlap (`getRect`): in release builds Flutter paints overflow silently over whatever is next to it. Template: `test/widget/inbox/inbox_sideways_type_test.dart` (`INBOX_SHOTS=<dir>` saves a PNG per case).
