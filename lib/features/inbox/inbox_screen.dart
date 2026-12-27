@@ -1662,7 +1662,12 @@ class _PagedPreviewState extends ConsumerState<_PagedPreview> {
             ),
           ),
           ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: widget.maxInfoHeight),
+            // Full width: a block with only short lines would shrink and end
+            // up centred in the card.
+            constraints: BoxConstraints(
+              minWidth: double.infinity,
+              maxHeight: widget.maxInfoHeight,
+            ),
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(
                 _CardInfo._labelGap,

@@ -240,4 +240,24 @@ void main() {
     // Block padding (8) below the sender line, nothing more.
     expect(info.bottom - t.getRect(find.textContaining('Landesamt')).bottom, 8);
   });
+
+  testWidgets('short lines stay left-aligned in the card', (t) async {
+    await pumpInbox(
+      t,
+      type: 'Brief',
+      title: 'AGB',
+      sender: 'Bank',
+      textScale: 1,
+      shot: 'short',
+    );
+    final info = t.getRect(
+      find.ancestor(
+        of: find.text('AGB'),
+        matching: find.byType(SingleChildScrollView),
+      ),
+    );
+    final card = t.getRect(find.byType(InboxDocumentZoom));
+    expect(info.left, card.left);
+    expect(info.width, card.width);
+  });
 }
