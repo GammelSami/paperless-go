@@ -63,6 +63,17 @@ class _OneDocumentApi extends PaperlessApi {
   );
 }
 
+/// Like Android 14+: small text grows by the full factor, large sizes don't.
+class _NonLinearScaler extends TextScaler {
+  const _NonLinearScaler();
+
+  @override
+  double scale(double fontSize) => fontSize < 30 ? fontSize * 1.8 : fontSize;
+
+  @override
+  double get textScaleFactor => 1.8;
+}
+
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(loadAppFontsOnce);
@@ -74,6 +85,10 @@ void main() {
     required String sender,
     required double textScale,
     required String shot,
+    Size size = const Size(412, 915),
+    TextScaler? scaler,
+    bool bold = false,
+    List<int> tags = const [],
   }) async {
     final tmp = Directory.systemTemp.createTempSync('inbox_type_');
     const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
@@ -88,7 +103,7 @@ void main() {
       );
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     });
-    t.view.physicalSize = const Size(824, 1830);
+    t.view.physicalSize = size * 2;
     t.view.devicePixelRatio = 2;
     t.platformDispatcher.textScaleFactorTestValue = textScale;
     addTearDown(t.view.reset);
@@ -103,7 +118,7 @@ void main() {
               Document(
                 id: 1,
                 title: title,
-                tags: const [1],
+                tags: [1, ...tags],
                 correspondent: 1,
                 documentType: 1,
               ),
@@ -112,6 +127,7 @@ void main() {
           tagsProvider.overrideWith(
             (ref) async => {
               1: const Tag(id: 1, name: 'I', slug: 'i', isInboxTag: true),
+              2: const Tag(id: 2, name: 'Steuer', slug: 'st'),
             },
           ),
           correspondentsProvider.overrideWith(
@@ -134,7 +150,16 @@ void main() {
         ],
         child: RepaintBoundary(
           key: boundary,
-          child: MaterialApp(theme: AppTheme.dark(), home: const InboxScreen()),
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: scaler, boldText: bold),
+              child: child!,
+            ),
+            home: const InboxScreen(),
+          ),
         ),
       ),
     );
@@ -175,9 +200,8 @@ void main() {
     expect(label.top, greaterThanOrEqualTo(info.top));
     expect(label.bottom, lessThanOrEqualTo(info.bottom));
     final preview = find.byType(InboxDocumentZoom);
-    if (preview.evaluate().isNotEmpty) {
-      expect(label.top, greaterThanOrEqualTo(t.getRect(preview).bottom));
-    }
+    expect(preview, findsOneWidget);
+    expect(label.top, greaterThanOrEqualTo(t.getRect(preview).bottom));
   }
 
   bool ellipsized(WidgetTester t, String type) => t
@@ -259,5 +283,63 @@ void main() {
     final card = t.getRect(find.byType(InboxDocumentZoom));
     expect(info.left, card.left);
     expect(info.width, card.width);
+  });
+
+  testWidgets('bold system font keeps the type readable', (t) async {
+    await pumpInbox(
+      t,
+      type: 'Lohnabrechnung',
+      title: 'AGB',
+      sender: 'Bank',
+      textScale: 1,
+      bold: true,
+      shot: 'bold',
+    );
+    expectBelowPreview(t, 'Lohnabrechnung');
+    expect(ellipsized(t, 'Lohnabrechnung'), isFalse);
+  });
+
+  testWidgets('non-linear text scaling keeps the type readable', (t) async {
+    await pumpInbox(
+      t,
+      type: 'Lohnabrechnung',
+      title: 'AGB',
+      sender: 'Bank',
+      textScale: 1,
+      scaler: const _NonLinearScaler(),
+      shot: 'nonlinear',
+    );
+    expectBelowPreview(t, 'Lohnabrechnung');
+    expect(ellipsized(t, 'Lohnabrechnung'), isFalse);
+  });
+
+  testWidgets('type stays inside the block next to tags', (t) async {
+    await pumpInbox(
+      t,
+      type: 'Lohnabrechnung',
+      title: 'AGB',
+      sender: 'Bank',
+      textScale: 1,
+      tags: const [2],
+      shot: 'tags',
+    );
+    expectBelowPreview(t, 'Lohnabrechnung');
+    expect(ellipsized(t, 'Lohnabrechnung'), isFalse);
+  });
+
+  testWidgets('low card shortens the type instead of scrolling it away', (
+    t,
+  ) async {
+    await pumpInbox(
+      t,
+      type: 'Lohnabrechnung',
+      title: 'AGB',
+      sender: 'Bank',
+      textScale: 1.3,
+      size: const Size(700, 260),
+      shot: 'low',
+    );
+    expectBelowPreview(t, 'Lohnabrechnung');
+    expect(ellipsized(t, 'Lohnabrechnung'), isTrue);
   });
 }

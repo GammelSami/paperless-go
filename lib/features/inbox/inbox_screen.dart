@@ -686,7 +686,13 @@ class _InboxCard extends ConsumerWidget {
         onToggleMark: dimmed ? null : onToggleMark,
         onPageChanged: dimmed ? null : onPageChanged,
         maxInfoHeight: box.maxHeight * 0.6,
-        info: _CardInfo(document: document),
+        info: _CardInfo(
+          document: document,
+          maxHeight: math.max(
+            0,
+            box.maxHeight * 0.6 - 2 * _CardStyle.block,
+          ),
+        ),
         footer: dimmed
             ? null
             : (deletePageButton) => Padding(
@@ -814,7 +820,7 @@ final _ruleMetricCache = <String, (double, double, double)>{};
 /// "Kategorie / Absender", then non-date custom fields and finally the tags.
 /// Inbox tags are left out (redundant here); dates live in the button row.
 class _CardInfo extends ConsumerWidget {
-  const _CardInfo({required this.document});
+  const _CardInfo({required this.document, required this.maxHeight});
 
   /// Same space left and right of the sideways type.
   static const _labelGap = 10.0;
@@ -824,6 +830,10 @@ class _CardInfo extends ConsumerWidget {
   static const _maxLabelLength = 140.0;
 
   final Document document;
+
+  /// Visible height of the info block; the sideways type never grows it past
+  /// this, or its start would sit below the scroll fold.
+  final double maxHeight;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -894,7 +904,13 @@ class _CardInfo extends ConsumerWidget {
     // in "Vertrag") get clipped.
     final labelStyle = _CardStyle.chip(
       context,
-    )?.copyWith(color: tokens.inkSoft, height: 1);
+    )?.copyWith(
+      color: tokens.inkSoft,
+      height: 1,
+      // Text applies the system's bold setting itself; the measurement below
+      // has to see it too.
+      fontWeight: MediaQuery.boldTextOf(context) ? FontWeight.bold : null,
+    );
     const labelPadding = EdgeInsets.symmetric(horizontal: _CardStyle.gap);
     final (top, bottom, labelLength) = _measureRuleBounds(
       docType: docType,
@@ -904,9 +920,12 @@ class _CardInfo extends ConsumerWidget {
       labelStyle: labelStyle,
       scaler: scaler,
     );
+    // Scale by the label's own factor: Android 14+ scales non-linearly, so
+    // scale(140) would hardly grow at all.
+    final labelSize = labelStyle?.fontSize ?? 11;
     final minLabelLength = math.min(
       labelLength,
-      scaler.scale(_maxLabelLength),
+      _maxLabelLength * scaler.scale(labelSize) / labelSize,
     );
 
     return Stack(
@@ -915,8 +934,10 @@ class _CardInfo extends ConsumerWidget {
           padding: const EdgeInsets.only(left: labelWidth + _labelGap),
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              minHeight:
-                  top + minLabelLength + labelPadding.horizontal + bottom,
+              minHeight: math.min(
+                top + minLabelLength + labelPadding.horizontal + bottom,
+                maxHeight,
+              ),
             ),
             child: details,
           ),
@@ -968,9 +989,12 @@ class _CardInfo extends ConsumerWidget {
     required TextStyle? labelStyle,
     required TextScaler scaler,
   }) {
-    final scaleKey = scaler.scale(16).toStringAsFixed(2);
+    final scaleKey = [
+      for (final style in [titleStyle, metaStyle, labelStyle])
+        scaler.scale(style?.fontSize ?? 16).toStringAsFixed(2),
+    ].join('/');
     final cacheKey =
-        '${titleStyle?.fontFamily}|${titleStyle?.fontSize}|$scaleKey|$hasChips|$docType';
+        '${titleStyle?.fontFamily}|${titleStyle?.fontSize}|$scaleKey|$hasChips|${labelStyle?.fontWeight}|$docType';
     final cached = _ruleMetricCache[cacheKey];
     if (cached != null) return cached;
 
