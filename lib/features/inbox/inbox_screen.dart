@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
@@ -805,8 +806,9 @@ class _DeckDepthCard extends StatelessWidget {
   }
 }
 
-/// Cached cap-height / baseline offsets for [_CardInfo]'s sideways type rule.
-final _ruleMetricCache = <String, (double, double)>{};
+/// Cached cap-height / baseline offsets and type length for [_CardInfo]'s
+/// sideways type rule.
+final _ruleMetricCache = <String, (double, double, double)>{};
 
 /// Document type written sideways along the left edge; next to it the title,
 /// "Kategorie / Absender", then non-date custom fields and finally the tags.
@@ -816,6 +818,10 @@ class _CardInfo extends ConsumerWidget {
 
   /// Same space left and right of the sideways type.
   static const _labelGap = 10.0;
+
+  /// The info block grows up to this much (at text scale 1) so the sideways
+  /// type fits next to short details; anything longer is cut off with "…".
+  static const _maxLabelLength = 140.0;
 
   final Document document;
 
@@ -872,7 +878,8 @@ class _CardInfo extends ConsumerWidget {
     }
 
     // Sideways label in a Stack (not IntrinsicHeight, which can't measure the
-    // LayoutBuilder in the tag block): it spans exactly the details' height.
+    // LayoutBuilder in the tag block): it spans exactly the details' height,
+    // which is at least the label's own length.
     const labelWidth = 16.0;
     final rule = Container(
       height: 1.5,
@@ -883,20 +890,36 @@ class _CardInfo extends ConsumerWidget {
     final titleStyle = _CardStyle.title(context);
     final metaStyle = _CardStyle.meta(context);
     final scaler = MediaQuery.textScalerOf(context);
-    final (top, bottom) = _measureRuleBounds(
-      title: document.title,
-      origin: origin,
+    // height 1: the line box must fit the 16-px column, or descenders (the g
+    // in "Vertrag") get clipped.
+    final labelStyle = _CardStyle.chip(
+      context,
+    )?.copyWith(color: tokens.inkSoft, height: 1);
+    const labelPadding = EdgeInsets.symmetric(horizontal: _CardStyle.gap);
+    final (top, bottom, labelLength) = _measureRuleBounds(
+      docType: docType,
       hasChips: hasChips,
       titleStyle: titleStyle,
       metaStyle: metaStyle,
+      labelStyle: labelStyle,
       scaler: scaler,
+    );
+    final minLabelLength = math.min(
+      labelLength,
+      scaler.scale(_maxLabelLength),
     );
 
     return Stack(
       children: [
         Padding(
           padding: const EdgeInsets.only(left: labelWidth + _labelGap),
-          child: details,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight:
+                  top + minLabelLength + labelPadding.horizontal + bottom,
+            ),
+            child: details,
+          ),
         ),
         Positioned(
           // Measured on screen: centred between card edge and text (the
@@ -909,29 +932,27 @@ class _CardInfo extends ConsumerWidget {
           // title to the last tag, with the type centred in the line.
           child: RotatedBox(
             quarterTurns: 3,
-            child: Row(
-              children: [
-                Expanded(child: rule),
-                Flexible(
-                  flex: 0,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: _CardStyle.gap,
-                    ),
-                    child: Text(
-                      docType,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      // height 1: the line box must fit the 16-px column,
-                      // or descenders (the g in "Vertrag") get clipped.
-                      style: _CardStyle.chip(
-                        context,
-                      )?.copyWith(color: tokens.inkSoft, height: 1),
+            child: LayoutBuilder(
+              builder: (context, box) => Row(
+                children: [
+                  Expanded(child: rule),
+                  // A Row measures non-flex children unbounded, so the type
+                  // needs its own limit or it runs up over the page.
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: box.maxWidth),
+                    child: Padding(
+                      padding: labelPadding,
+                      child: Text(
+                        docType,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: labelStyle,
+                      ),
                     ),
                   ),
-                ),
-                Expanded(child: rule),
-              ],
+                  Expanded(child: rule),
+                ],
+              ),
             ),
           ),
         ),
@@ -939,17 +960,17 @@ class _CardInfo extends ConsumerWidget {
     );
   }
 
-  static (double, double) _measureRuleBounds({
-    required String title,
-    required String origin,
+  static (double, double, double) _measureRuleBounds({
+    required String docType,
     required bool hasChips,
     required TextStyle? titleStyle,
     required TextStyle? metaStyle,
+    required TextStyle? labelStyle,
     required TextScaler scaler,
   }) {
     final scaleKey = scaler.scale(16).toStringAsFixed(2);
     final cacheKey =
-        '${titleStyle?.fontFamily}|${titleStyle?.fontSize}|$scaleKey|$hasChips';
+        '${titleStyle?.fontFamily}|${titleStyle?.fontSize}|$scaleKey|$hasChips|$docType';
     final cached = _ruleMetricCache[cacheKey];
     if (cached != null) return cached;
 
@@ -979,8 +1000,17 @@ class _CardInfo extends ConsumerWidget {
       metaPainter.dispose();
     }
 
+    final labelPainter = TextPainter(
+      text: TextSpan(text: docType, style: labelStyle),
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+      maxLines: 1,
+    )..layout();
+    final labelLength = labelPainter.width.ceilToDouble();
+    labelPainter.dispose();
+
     if (_ruleMetricCache.length > 32) _ruleMetricCache.clear();
-    final result = (top, bottom);
+    final result = (top, bottom, labelLength);
     _ruleMetricCache[cacheKey] = result;
     return result;
   }
