@@ -3,7 +3,7 @@
 # run-paperless-fable.sh — bounded autonomous debug-pipeline launcher for
 # Paperless Go (Flutter/Dart client for Paperless-ngx).
 #
-# Runs the 5-pass debugging protocol documented in CLAUDE.md
+# Runs the 5-pass debugging protocol documented in AGENTS.md
 # (Diagnostician -> Analyst -> Fixer -> Verifier, via .claude/agents/) against
 # the next bug file in debug/queue/. Unlike a prior version of this script,
 # it does NOT target the Go codebase, does NOT use
@@ -48,7 +48,7 @@ LOG_FILE="$LOG_DIR/${BUG_NAME}-${TIMESTAMP}.log"
 
 PROMPT_CONTENT=$(cat << EOF
 You are the Debug Orchestrator for Paperless Go, a Flutter/Dart mobile
-client for Paperless-ngx. Read CLAUDE.md in the repo root for the full
+client for Paperless-ngx. Read AGENTS.md in the repo root for the full
 5-pass debugging protocol before doing anything else.
 
 Bug file: ${BUG_FILE}
@@ -68,13 +68,13 @@ Execute the protocol in order, delegating each pass to its subagent:
    \`flutter analyze\`, add/confirm a regression test, and report evidence.
 
 If verification fails, cycle back to the diagnostician — max 3 attempts
-per the YOLO Rules in CLAUDE.md, then stop and log findings instead of
+per the YOLO Rules in AGENTS.md, then stop and log findings instead of
 looping further.
 
 Do not run \`go test\`, do not create Go-specific artifacts
 (PR_DESCRIPTION.md / ROADMAP.md / ENG_AUDIT_AND_BUILD_LOG.md are not part
 of this project's workflow), and do not touch main directly — work on a
-debug/<bug-name> branch per CLAUDE.md's Bug Queue rules.
+debug/<bug-name> branch per AGENTS.md's Bug Queue rules.
 
 Commit the fix with a clear conventional-commit message referencing the
 bug name. Update debug/reports/${BUG_NAME}.md with the resolution.

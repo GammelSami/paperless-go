@@ -1,4 +1,4 @@
-# Paperless Go — CLAUDE.md
+# Paperless Go — AGENTS.md
 
 ## Project Overview
 
@@ -134,7 +134,7 @@ User reports bug
        │
        ▼
   ┌─────────────┐
-  │ Orchestrator │ (main Claude Code session / CLAUDE.md)
+  │ Orchestrator │ (main Claude Code session / AGENTS.md)
   │  reads bug   │
   └──────┬──────┘
          │
@@ -264,7 +264,7 @@ for bug_file in "$QUEUE_DIR"/*.md; do
   # Run orchestrated debug pipeline
   claude --dangerously-skip-permissions \
     --model claude-sonnet-4-5-20250929 \
-    -p "You are the Debug Orchestrator for Paperless Go. Read CLAUDE.md for the full protocol.
+    -p "You are the Debug Orchestrator for Paperless Go. Read AGENTS.md for the full protocol.
 
 Bug file: ${bug_file}
 Bug contents:
@@ -436,7 +436,7 @@ GET /api/search/auto_complete/?term=inv  → autocomplete suggestions
 
 ## Build & Test Commands
 
-Deploy: push to `main` → `.github/workflows/fork-release.yml` builds a signed APK as GitHub release → Obtainium updates Sam's Pixel. No manual install.
+Deploy: push to `main` → `.github/workflows/fork-release.yml` runs CI and, only if it is green, builds a signed APK as GitHub release → Obtainium updates Sam's Pixel. No manual install.
 
 ```bash
 # Run all tests

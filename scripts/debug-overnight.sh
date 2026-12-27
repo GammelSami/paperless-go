@@ -1,9 +1,9 @@
 #!/bin/bash
 # scripts/debug-overnight.sh
 # Run all bugs in debug/queue/ sequentially through the 5-pass debug
-# pipeline (see CLAUDE.md and run-paperless-fable.sh).
+# pipeline (see AGENTS.md and run-paperless-fable.sh).
 #
-# Deliberately deviates from the CLAUDE.md "Overnight Runner Script"
+# Deliberately deviates from the AGENTS.md "Overnight Runner Script"
 # snippet in two ways:
 #   - No --dangerously-skip-permissions: sessions run under the project's
 #     normal permission flow.

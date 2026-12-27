@@ -4,7 +4,7 @@
 // only, so query-string construction can change without breaking these
 // tests) to replay recorded Paperless-ngx response shapes from
 // test/fixtures/api/ without touching a live server. These fixtures encode
-// the known API gotchas documented in CLAUDE.md:
+// the known API gotchas documented in AGENTS.md:
 //   - `created` is a date-only string, not a datetime
 //   - custom field `select` values are {id, label} objects, not plain strings
 //   - a note's `user` field is a user object, not just an ID
