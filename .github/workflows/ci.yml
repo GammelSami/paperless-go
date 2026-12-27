@@ -1,9 +1,9 @@
 name: CI
 
+# Pushes to main run this as the first job of fork-release.yml.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 jobs:
